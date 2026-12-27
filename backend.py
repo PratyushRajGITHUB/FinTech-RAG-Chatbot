@@ -1,139 +1,290 @@
 
 import os
 import re
-import fitz
-import faiss
+import glob
 import numpy as np
+import faiss
+import fitz
 
-from pathlib import Path
-from sentence_transformers import SentenceTransformer
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from google import genai
+from google.genai import types
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-BASE_DIR = Path(__file__).resolve().parent
-PDF_FOLDER = BASE_DIR / "documents"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
+
+client = genai.Client(api_key=GEMINI_API_KEY)
+
+EMBEDDING_MODEL = "gemini-embedding-001"
+GENERATION_MODEL = "gemini-2.5-flash"
+
+DOCUMENT_FOLDER = "documents"
 
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
 TOP_K = 5
 
-api_key = os.getenv("GEMINI_API_KEY")
 
-if not api_key:
-    raise ValueError(
-        "GEMINI_API_KEY is missing. "
-        "Set your Gemini API key in the terminal."
+# ============================================================
+# FASTAPI APPLICATION
+# ============================================================
+
+app = FastAPI(
+    title="FinTech RAG Chatbot",
+    description="FinTech customer support chatbot using RAG",
+    version="1.0"
+)
+
+origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+frontend_url = os.getenv("FRONTEND_URL")
+
+if frontend_url:
+    origins.append(frontend_url.rstrip("/"))
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ============================================================
+# REQUEST MODEL
+# ============================================================
+
+class ChatRequest(BaseModel):
+    question: str = Field(
+        min_length=1,
+        max_length=2000
     )
-
-client = genai.Client(api_key=api_key)
 
 
 # ============================================================
 # LOAD PDF DOCUMENTS
 # ============================================================
 
-documents = []
+def load_documents():
 
-print("Loading PDF documents...")
+    documents = []
 
-for pdf_file in PDF_FOLDER.glob("*.pdf"):
+    pdf_files = glob.glob(
+        os.path.join(DOCUMENT_FOLDER, "*.pdf")
+    )
 
-    pdf = fitz.open(pdf_file)
+    if not pdf_files:
+        raise RuntimeError(
+            "No PDF files found inside documents folder."
+        )
 
-    for page_number, page in enumerate(pdf):
+    print("Loading PDF documents...")
 
-        text = page.get_text("text").strip()
+    for pdf_path in pdf_files:
 
-        if text:
-            documents.append({
-                "source": pdf_file.name,
-                "page": page_number + 1,
-                "text": text
-            })
+        pdf_name = os.path.basename(pdf_path)
 
-    pdf.close()
+        pdf = fitz.open(pdf_path)
 
-print("PDF pages extracted:", len(documents))
+        for page_number, page in enumerate(pdf, start=1):
+
+            page_text = page.get_text("text")
+
+            if page_text.strip():
+
+                documents.append({
+                    "text": page_text,
+                    "source": pdf_name,
+                    "page": page_number
+                })
+
+        pdf.close()
+
+    print("PDF pages loaded:", len(documents))
+
+    return documents
 
 
 # ============================================================
 # SPLIT DOCUMENTS INTO CHUNKS
 # ============================================================
 
-splitter = RecursiveCharacterTextSplitter(
-    chunk_size=CHUNK_SIZE,
-    chunk_overlap=CHUNK_OVERLAP
-)
+def create_chunks(documents):
 
-chunks = []
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP
+    )
 
-for document in documents:
+    chunks = []
 
-    split_texts = splitter.split_text(document["text"])
+    for document in documents:
 
-    for chunk_text in split_texts:
+        split_texts = splitter.split_text(
+            document["text"]
+        )
 
-        chunks.append({
-            "source": document["source"],
-            "page": document["page"],
-            "text": chunk_text
-        })
+        for chunk_text in split_texts:
 
-print("Text chunks created:", len(chunks))
+            chunks.append({
+                "text": chunk_text,
+                "source": document["source"],
+                "page": document["page"]
+            })
+
+    print("Total chunks created:", len(chunks))
+
+    return chunks
 
 
 # ============================================================
-# CREATE EMBEDDINGS
+# HOSTED GEMINI EMBEDDING FUNCTION
 # ============================================================
 
-print("Loading embedding model...")
+def get_embedding(text, task_type):
 
-embedding_model = SentenceTransformer(EMBEDDING_MODEL)
+    result = client.models.embed_content(
+        model=EMBEDDING_MODEL,
+        contents=text,
+        config=types.EmbedContentConfig(
+            task_type=task_type
+        )
+    )
 
-chunk_texts = [chunk["text"] for chunk in chunks]
+    vector = np.array(
+        result.embeddings[0].values,
+        dtype="float32"
+    )
 
-embeddings = embedding_model.encode(
-    chunk_texts,
-    normalize_embeddings=True,
-    show_progress_bar=True
-)
+    # Normalize vectors for cosine similarity
+    norm = np.linalg.norm(vector)
 
-embeddings = np.array(embeddings).astype("float32")
+    if norm > 0:
+        vector = vector / norm
+
+    return vector
 
 
 # ============================================================
 # CREATE FAISS VECTOR INDEX
 # ============================================================
 
-dimension = embeddings.shape[1]
+def create_vector_index(chunks):
 
-index = faiss.IndexFlatIP(dimension)
+    print("Creating embeddings using Gemini API...")
 
-index.add(embeddings)
+    embeddings = []
 
-print("FAISS vectors stored:", index.ntotal)
+    for i, chunk in enumerate(chunks):
+
+        vector = get_embedding(
+            chunk["text"],
+            "RETRIEVAL_DOCUMENT"
+        )
+
+        embeddings.append(vector)
+
+        if (i + 1) % 10 == 0:
+            print(
+                f"Embedded {i + 1}/{len(chunks)} chunks"
+            )
+
+    embeddings = np.array(
+        embeddings,
+        dtype="float32"
+    )
+
+    dimension = embeddings.shape[1]
+
+    index = faiss.IndexFlatIP(dimension)
+
+    index.add(embeddings)
+
+    print("FAISS vectors stored:", index.ntotal)
+
+    return index
+
+
+# ============================================================
+# LOAD DOCUMENTS AND BUILD INDEX
+# ============================================================
+
+print("Starting FinTech RAG chatbot...")
+
+documents = load_documents()
+
+chunks = create_chunks(documents)
+
+index = create_vector_index(chunks)
+
 print("Chatbot is ready!")
 
 
 # ============================================================
-# RUPEE CURRENCY FORMATTING
+# RETRIEVE RELEVANT DOCUMENT CHUNKS
+# ============================================================
+
+def retrieve_context(question, top_k=TOP_K):
+
+    query_embedding = get_embedding(
+        question,
+        "RETRIEVAL_QUERY"
+    )
+
+    query_embedding = np.array(
+        [query_embedding],
+        dtype="float32"
+    )
+
+    scores, indices = index.search(
+        query_embedding,
+        min(top_k, len(chunks))
+    )
+
+    retrieved_chunks = []
+
+    for score, chunk_index in zip(
+        scores[0],
+        indices[0]
+    ):
+
+        if chunk_index == -1:
+            continue
+
+        chunk = chunks[chunk_index]
+
+        retrieved_chunks.append({
+            "text": chunk["text"],
+            "source": chunk["source"],
+            "page": chunk["page"],
+            "score": float(score)
+        })
+
+    return retrieved_chunks
+
+
+# ============================================================
+# FORMAT CURRENCY
 # ============================================================
 
 def fix_currency_format(answer):
 
-    # Replace OCR/text-rendered I before a numeric amount with ₹
     answer = re.sub(
         r"(?<![A-Za-z])I(?=\s*\d)",
         "₹",
@@ -144,215 +295,95 @@ def fix_currency_format(answer):
 
 
 # ============================================================
-# RETRIEVE RELEVANT DOCUMENT CHUNKS
+# GENERATE GROUNDED ANSWER
 # ============================================================
 
-def retrieve_chunks(question):
-
-    question_embedding = embedding_model.encode(
-        [question],
-        normalize_embeddings=True
-    )
-
-    question_embedding = np.array(
-        question_embedding
-    ).astype("float32")
-
-    scores, indices = index.search(
-        question_embedding,
-        TOP_K
-    )
-
-    retrieved = []
-
-    for idx in indices[0]:
-
-        if idx >= 0:
-
-            retrieved.append(chunks[idx])
-
-    # Additional keyword matching
-
-    question_words = set(
-        re.findall(
-            r"\b[a-zA-Z0-9]+\b",
-            question.lower()
-        )
-    )
-
-    for chunk in chunks:
-
-        chunk_words = set(
-            re.findall(
-                r"\b[a-zA-Z0-9]+\b",
-                chunk["text"].lower()
-            )
-        )
-
-        overlap = len(
-            question_words.intersection(chunk_words)
-        )
-
-        if overlap >= 3 and chunk not in retrieved:
-
-            retrieved.append(chunk)
-
-        if len(retrieved) >= 10:
-            break
-
-    return retrieved
-
-
-# ============================================================
-# CHATBOT FUNCTION
-# ============================================================
-
-def fintech_chatbot_with_sources(question):
-
-    question = question.strip()
-
-    if not question:
-
-        return "Please enter a question.", []
-
-    retrieved_chunks = retrieve_chunks(question)
+def generate_answer(question, retrieved_chunks):
 
     if not retrieved_chunks:
 
         return (
-            "I could not find the information "
+            "I could not find relevant information "
             "in the provided documents."
-        ), []
+        )
 
     context = ""
 
     for chunk in retrieved_chunks:
 
         context += (
-            "\nSource: "
-            + chunk["source"]
-            + ", Page: "
-            + str(chunk["page"])
-            + "\n"
-            + chunk["text"]
-            + "\n"
+            f"\nSource: {chunk['source']}\n"
+            f"Page: {chunk['page']}\n"
+            f"Content: {chunk['text']}\n"
+            f"{'-' * 50}\n"
         )
 
     prompt = f"""
-You are FinBase's customer support assistant.
+You are a helpful FinTech customer support assistant.
 
-Answer the customer's question using ONLY the information
-provided in the document context below.
+Answer the user's question using ONLY the information
+provided in the context below.
 
-Rules:
-1. Do not invent information.
-2. If the answer is not present in the context,
-   say that you could not find it in the provided documents.
-3. Give a clear and helpful answer.
-4. Preserve important numbers, interest rates and conditions.
-5. Use ₹ for Indian Rupee amounts.
-6. Do not mention unrelated information.
-7. Do not provide citations inside the answer.
-   Sources are returned separately by the application.
+IMPORTANT RULES:
 
-DOCUMENT CONTEXT:
+1. Do not invent facts, rates, fees, benefits or policies.
+2. If the answer is not available in the context,
+   clearly say that you could not find the information
+   in the provided documents.
+3. Keep the answer clear and helpful.
+4. Include the source PDF filename and page number
+   when providing factual information.
+5. Do not use outside knowledge.
+6. Preserve the correct currency symbols and numbers.
+
+CONTEXT:
+
 {context}
 
-CUSTOMER QUESTION:
+USER QUESTION:
+
 {question}
 
 ANSWER:
 """
 
-    try:
+    response = client.models.generate_content(
+        model=GENERATION_MODEL,
+        contents=prompt
+    )
 
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt
-        )
+    answer = response.text.strip()
 
-        if response.text:
+    answer = fix_currency_format(answer)
 
-            answer = response.text.strip()
-
-            # Fix currency formatting before returning the answer
-            answer = fix_currency_format(answer)
-
-            sources = []
-
-            for chunk in retrieved_chunks:
-
-                source_info = {
-                    "source": chunk["source"],
-                    "page": chunk["page"]
-                }
-
-                if source_info not in sources:
-
-                    sources.append(source_info)
-
-            return answer, sources
-
-        return (
-            "I could not generate a response. "
-            "Please try asking your question again."
-        ), []
-
-    except Exception as error:
-
-        print("Gemini error:", error)
-
-        return (
-            "An error occurred while generating the answer. "
-            "Please try again."
-        ), []
+    return answer
 
 
 # ============================================================
-# FASTAPI APPLICATION
-# ============================================================
-
-app = FastAPI(
-    title="FinBase FinTech Chatbot",
-    description="PDF-based RAG customer support assistant",
-    version="1.0"
-)
-
-
-# ============================================================
-# CORS CONFIGURATION FOR REACT
-# ============================================================
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173"
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
-
-
-# ============================================================
-# REQUEST MODEL
-# ============================================================
-
-class ChatRequest(BaseModel):
-
-    question: str
-
-
-# ============================================================
-# HOME ENDPOINT
+# ROOT ENDPOINT
 # ============================================================
 
 @app.get("/")
 def home():
 
     return {
-        "message": "FinTech Chatbot API is running!"
+        "message": "FinTech RAG Chatbot API is running",
+        "status": "success"
+    }
+
+
+# ============================================================
+# HEALTH CHECK
+# ============================================================
+
+@app.get("/health")
+def health():
+
+    return {
+        "status": "healthy",
+        "documents_loaded": len(documents),
+        "chunks_created": len(chunks),
+        "faiss_vectors": index.ntotal
     }
 
 
@@ -363,15 +394,62 @@ def home():
 @app.post("/chat")
 def chat(request: ChatRequest):
 
-    answer, sources = fintech_chatbot_with_sources(
-        request.question
-    )
+    question = request.question.strip()
 
-    return {
-        "question": request.question,
-        "answer": answer,
-        "sources": sources
-    }
+    if not question:
+
+        return {
+            "answer": "Please enter a question.",
+            "sources": []
+        }
+
+    print("\n" + "=" * 60)
+    print("Customer Question:", question)
+    print("=" * 60)
+
+    try:
+
+        retrieved_chunks = retrieve_context(
+            question,
+            top_k=TOP_K
+        )
+
+        answer = generate_answer(
+            question,
+            retrieved_chunks
+        )
+
+        sources = []
+
+        for chunk in retrieved_chunks:
+
+            source_info = {
+                "source": chunk["source"],
+                "page": chunk["page"],
+                "score": chunk["score"]
+            }
+
+            if source_info not in sources:
+                sources.append(source_info)
+
+        print("Answer generated successfully.")
+
+        return {
+            "answer": answer,
+            "sources": sources
+        }
+
+    except Exception as e:
+
+        print("Chat error:", str(e))
+
+        return {
+            "answer": (
+                "Sorry, an error occurred while processing "
+                "your question. Please try again."
+            ),
+            "sources": []
+        }
 
 
 # ============================================================
@@ -384,7 +462,7 @@ if __name__ == "__main__":
 
     uvicorn.run(
         app,
-        host="127.0.0.1",
-        port=8000,
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", 8000)),
         reload=False
     )

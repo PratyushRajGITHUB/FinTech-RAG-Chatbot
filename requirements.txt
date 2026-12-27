@@ -3,7 +3,6 @@ uvicorn
 pydantic
 pymupdf
 langchain-text-splitters
-sentence-transformers
 faiss-cpu
 numpy
 google-genai
