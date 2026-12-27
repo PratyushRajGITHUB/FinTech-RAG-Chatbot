@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+pydantic
+pymupdf
+numpy
+scikit-learn
+google-genai
