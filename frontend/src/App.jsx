@@ -26,9 +26,7 @@ function App() {
     setLoading(true);
 
     try {
-      const response = await fetch(
-        "http://127.0.0.1:8001/chat",
-        {
+      const response = await fetch("https://fintech-rag-chatbot.onrender.com/chat", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
